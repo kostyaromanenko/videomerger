@@ -1,0 +1,15 @@
+# Python / build artifacts
+.venv/
+__pycache__/
+build/
+dist/
+*.spec
+
+# Editor swap files
+*.kate-swp
+
+# Media (large files)
+*.mp4
+*.mkv
+*.mov
+Videos/
