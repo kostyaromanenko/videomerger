@@ -1,6 +1,7 @@
 """Video Merger — a small GUI around ffmpeg's concat demuxer (lossless, no re-encode)."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -8,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QStandardPaths, Qt
+from PySide6.QtCore import QProcess, QProcessEnvironment, QStandardPaths, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -59,15 +60,75 @@ def default_output() -> Path:
     return folder / "merged.mp4"
 
 
-def probe_duration(ffprobe: str, path: Path) -> float:
+def tool_env() -> dict[str, str]:
+    """Environment for ffmpeg/ffprobe.
+
+    PyInstaller points LD_LIBRARY_PATH at the bundled libraries, which could make
+    the system's ffmpeg load the wrong ones. Restore the original value.
+    """
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        env.pop("LD_LIBRARY_PATH", None)
+        if original:
+            env["LD_LIBRARY_PATH"] = original
+    return env
+
+
+def probe(ffprobe: str, path: Path) -> tuple[float, list[dict] | None]:
+    """Return (duration in seconds, audio/video streams); (0.0, None) if unreadable."""
     try:
         out = subprocess.run(
-            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
-            capture_output=True, text=True, check=True,
+            [ffprobe, "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,codec_name,width,height,pix_fmt,"
+             "sample_rate,channels,time_base:stream_disposition=attached_pic",
+             "-of", "json", str(path)],
+            capture_output=True, encoding="utf-8", errors="replace", check=True, env=tool_env(),
         ).stdout
-        return float(json.loads(out)["format"]["duration"])
-    except Exception:
-        return 0.0
+        info = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0.0, None
+    streams = [
+        s for s in info.get("streams", [])
+        if s.get("codec_type") in ("video", "audio")
+        and not s.get("disposition", {}).get("attached_pic")  # cover art
+    ]
+    try:
+        duration = float(info["format"]["duration"])
+    except (KeyError, ValueError):
+        duration = 0.0
+    return duration, streams
+
+
+STREAM_FIELDS = {
+    "codec_type": "stream type",
+    "codec_name": "codec",
+    "width": "width",
+    "height": "height",
+    "pix_fmt": "pixel format",
+    "sample_rate": "sample rate",
+    "channels": "audio channels",
+    "time_base": "time base",
+}
+
+
+def find_mismatches(videos: list[Path], streams: list[list[dict] | None]) -> list[str]:
+    """Describe how each video differs from the first one; empty if all match."""
+    problems = [f"{v.name}: could not be read" for v, s in zip(videos, streams) if s is None]
+    readable = [(v, s) for v, s in zip(videos, streams) if s is not None]
+    if not readable:
+        return problems
+    reference = readable[0][1]
+    for video, own in readable[1:]:
+        if len(own) != len(reference):
+            problems.append(f"{video.name}: {len(own)} audio/video streams instead of {len(reference)}")
+            continue
+        for ref, cur in zip(reference, own):
+            for field, label in STREAM_FIELDS.items():
+                if ref.get(field) != cur.get(field):
+                    problems.append(f"{video.name}: {ref.get('codec_type')} {label} is "
+                                    f"{cur.get(field)} instead of {ref.get(field)}")
+    return problems
 
 
 def human_size(n: int) -> str:
@@ -89,6 +150,7 @@ class MainWindow(QWidget):
         self.ffprobe = find_tool("ffprobe")
         self.process: QProcess | None = None
         self.list_path: Path | None = None
+        self.partial: Path | None = None
         self.total_seconds = 0.0
 
         # File list
@@ -182,12 +244,19 @@ class MainWindow(QWidget):
 
     def move_selected(self, delta):
         rows = sorted((self.list.row(i) for i in self.list.selectedItems()), reverse=delta > 0)
+        edge = 0 if delta < 0 else self.list.count() - 1
+        moved = []
         for row in rows:
-            new = row + delta
-            if 0 <= new < self.list.count():
-                item = self.list.takeItem(row)
-                self.list.insertItem(new, item)
-                item.setSelected(True)
+            if row == edge:  # already as far as it can go; later items stop next to it
+                edge -= delta
+                moved.append(self.list.item(row))
+                continue
+            item = self.list.takeItem(row)
+            self.list.insertItem(row + delta, item)
+            moved.append(item)
+        self.list.clearSelection()
+        for item in moved:
+            item.setSelected(True)
 
     def sort_items(self):
         paths = [Path(self.list.item(i).data(Qt.UserRole)) for i in range(self.list.count())]
@@ -225,6 +294,20 @@ class MainWindow(QWidget):
         self.btn_cancel.setEnabled(running)
         self.list.setEnabled(not running)
 
+    def confirm_mismatches(self, problems):
+        if not problems:
+            return True
+        shown = "\n".join(f"• {p}" for p in problems[:8])
+        if len(problems) > 8:
+            shown += f"\n…and {len(problems) - 8} more"
+        answer = QMessageBox.warning(
+            self, "Videos don't match",
+            "These videos differ, so the merged file may not play correctly:\n\n"
+            f"{shown}\n\nMerge anyway?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        return answer == QMessageBox.Yes
+
     def start_merge(self):
         if not self.ffmpeg:
             QMessageBox.critical(self, "ffmpeg missing", "ffmpeg was not found on this system.")
@@ -237,6 +320,18 @@ class MainWindow(QWidget):
         if output.resolve() in {v.resolve() for v in videos}:
             QMessageBox.warning(self, "Video Merger", "The output file can't be one of the inputs.")
             return
+        if output.is_dir():
+            QMessageBox.warning(self, "Video Merger", "The output path is a folder. Add a file name.")
+            return
+
+        self.total_seconds = 0.0
+        if self.ffprobe:
+            durations, streams = zip(*(probe(self.ffprobe, v) for v in videos))
+            # One unknown duration would make the percentage wrong
+            self.total_seconds = sum(durations) if all(durations) else 0.0
+            if not self.confirm_mismatches(find_mismatches(videos, list(streams))):
+                return
+
         if output.exists():
             if QMessageBox.question(self, "Overwrite?", f"{output.name} exists. Overwrite?") != QMessageBox.Yes:
                 return
@@ -247,7 +342,6 @@ class MainWindow(QWidget):
                 f.write("file '{}'\n".format(v.resolve().as_posix().replace("'", "'\\''")))
             self.list_path = Path(f.name)
 
-        self.total_seconds = sum(probe_duration(self.ffprobe, v) for v in videos) if self.ffprobe else 0.0
         self.progress.setValue(0)
         if not self.total_seconds:
             self.progress.setRange(0, 0)  # busy indicator
@@ -257,9 +351,15 @@ class MainWindow(QWidget):
         for i, v in enumerate(videos, 1):
             self.write_log(f"  {i}. {v.name}")
 
+        # Write next to the target and rename on success, so that a cancelled or
+        # failed merge never damages an existing file.
         self.output = output
-        self.stderr_tail: list[str] = []
+        self.partial = output.with_name(f".videomerger-{os.getpid()}{output.suffix}")
+        env = QProcessEnvironment()
+        for key, value in tool_env().items():
+            env.insert(key, value)
         self.process = QProcess(self)
+        self.process.setProcessEnvironment(env)
         self.process.readyReadStandardOutput.connect(self.on_stdout)
         self.process.readyReadStandardError.connect(self.on_stderr)
         self.process.finished.connect(self.on_finished)
@@ -268,7 +368,7 @@ class MainWindow(QWidget):
             "-y", "-hide_banner", "-loglevel", "error", "-nostats",
             "-f", "concat", "-safe", "0", "-i", str(self.list_path),
             "-c", "copy", "-progress", "pipe:1",
-            str(output),
+            str(self.partial),
         ])
         self.set_running(True)
 
@@ -295,10 +395,18 @@ class MainWindow(QWidget):
     def on_finished(self, code, status):
         cancelled = getattr(self, "_cancelled", False)
         self._cancelled = False
+        error = None
+        if not cancelled and status == QProcess.NormalExit and code == 0:
+            try:
+                os.replace(self.partial, self.output)
+                self.partial = None
+            except OSError as e:
+                error = e
         self.cleanup()
         if cancelled:
             self.write_log("Cancelled.")
-            self.output.unlink(missing_ok=True)
+        elif error:
+            self.write_log(f"\n✖ Could not save {self.output}: {error}")
         elif status == QProcess.NormalExit and code == 0:
             self.progress.setValue(1000)
             self.write_log(f"\n✔ Done: {self.output}  ({human_size(self.output.stat().st_size)})")
@@ -318,6 +426,9 @@ class MainWindow(QWidget):
         if self.list_path:
             self.list_path.unlink(missing_ok=True)
             self.list_path = None
+        if self.partial:
+            self.partial.unlink(missing_ok=True)
+            self.partial = None
 
     def closeEvent(self, e):
         if self.process and self.process.state() != QProcess.NotRunning:
