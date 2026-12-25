@@ -1,0 +1,54 @@
+name: Build macOS app
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: apple-silicon
+            runner: macos-15
+          - name: intel
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Check that the app starts
+        run: |
+          dist/VideoMerger.app/Contents/MacOS/VideoMerger &
+          pid=$!
+          sleep 15
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "The app exited during startup" >&2
+            exit 1
+          fi
+          kill "$pid"
+
+      # ditto keeps the symlinks and permissions that the app bundle relies on
+      - name: Package
+        run: ditto -c -k --keepParent dist/VideoMerger.app "VideoMerger-macos-${{ matrix.name }}.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: VideoMerger-macos-${{ matrix.name }}
+          path: VideoMerger-macos-${{ matrix.name }}.zip
+          if-no-files-found: error

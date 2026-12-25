@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, Qt
+from PySide6.QtCore import QProcess, QStandardPaths, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -29,17 +29,34 @@ from PySide6.QtWidgets import (
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".m4v", ".ts", ".webm", ".avi"}
 
 
+# Apps opened from Finder don't inherit the shell's PATH, so check the usual
+# Homebrew (Apple Silicon, Intel) and MacPorts locations explicitly.
+MACOS_TOOL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin")
+
+
 def natural_key(path: Path):
     return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", path.name)]
 
 
 def find_tool(name: str) -> str | None:
-    """Look next to the executable first (for bundled builds), then on PATH."""
+    """Look next to the executable first (for bundled builds), then on PATH, then in macOS package manager dirs."""
     base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
     for candidate in (base / name, base / f"{name}.exe"):
         if candidate.is_file():
             return str(candidate)
-    return shutil.which(name)
+    found = shutil.which(name)
+    if not found and sys.platform == "darwin":
+        found = shutil.which(name, path=":".join(MACOS_TOOL_DIRS))
+    return found
+
+
+def default_output() -> Path:
+    """The system's videos folder, or its "Videos" subfolder if there is one."""
+    movies = QStandardPaths.writableLocation(QStandardPaths.MoviesLocation)
+    folder = Path(movies) if movies else Path.home()
+    if (folder / "Videos").is_dir():
+        folder = folder / "Videos"
+    return folder / "merged.mp4"
 
 
 def probe_duration(ffprobe: str, path: Path) -> float:
@@ -104,7 +121,7 @@ class MainWindow(QWidget):
         top.addLayout(side)
 
         # Output
-        self.output_edit = QLineEdit(str(Path.home() / "Відео" / "Videos" / "merged.mp4"))
+        self.output_edit = QLineEdit(str(default_output()))
         btn_out = QPushButton("Browse…")
         btn_out.clicked.connect(self.choose_output)
         out_row = QHBoxLayout()
